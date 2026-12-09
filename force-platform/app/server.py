@@ -18,6 +18,10 @@
   POST /api/hold/release {token}  放行挂起读数（写控制目录）
   GET  /api/hold/<token> 查看挂起读数结果
   POST /api/calibrate    校准端：2 秒内并发连上当前机两路，取力值+零点
+  POST /api/diag         在线启停拒读诊断 {enabled: bool}（进程不重启）
+  GET  /api/diag         诊断开关状态 + 已存档拒读事件列表
+  GET  /api/diag/<id>    展开一条拒读证据（拒绝的仪表号 + 当时占用两路的
+                         挂起编号；证据来自 ERR FULL 行，取证不另开连接）
 """
 from __future__ import annotations
 
@@ -50,6 +54,59 @@ _held_lock = threading.RLock()
 _held_reads: dict[str, HeldRead] = {}
 _legacy_conn = None          # legacy 模式缓存的长连接
 _legacy_peer = None          # 该长连接实际连着哪台仪表
+
+# ---------------------------------------------------------------------- #
+# 拒读诊断（可在线启停）：诊断开启期间，每次被仪表以“两路已满”拒绝，
+# 都把拒绝行内的证据（拒绝的仪表号 + 当时占用两路的挂起编号）存档，
+# 供事后展开查询。证据全部来自 ERR FULL 响应行本身，取证不另开连接；
+# 启停只翻内存开关，看板与仪表进程均不重启（PID 不变）。
+# ---------------------------------------------------------------------- #
+_diag_lock = threading.RLock()
+_diag_enabled = False
+_rejections: list[dict] = []     # 拒读事件档案，新的追加在尾
+REJECTION_KEEP = 100             # 环形保留最近 100 条，原证据不被新拒读冲掉
+
+
+def _record_rejection(source: str, exc: MeterFull, kind: str | None,
+                      elapsed: float | None) -> dict | None:
+    """诊断开启时把本次拒读证据存档并返回事件；关闭时返回 None。"""
+    with _diag_lock:
+        if not _diag_enabled:
+            return None
+        state = load_state()
+        rej = {
+            "id": f"rej-{uuid.uuid4().hex[:8]}",
+            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "source": source,            # read / hold / calibrate
+            "kind": kind,                # FORCE / ZERO / None
+            "meter_id": exc.meter_id,    # 拒绝请求的仪表号
+            "holders": exc.holders,      # 当时占用两路的挂起编号等
+            "channels": exc.channels,
+            "raw": exc.raw,              # 原始 ERR FULL 行
+            "elapsed_ms": (round(elapsed * 1000, 1)
+                           if elapsed is not None else None),
+            "mode": state["mode"],
+            "entry_target": state["target"],
+        }
+        _rejections.append(rej)
+        del _rejections[:-REJECTION_KEEP]
+        return rej
+
+
+def _full_response(exc: MeterFull, source: str, kind: str | None,
+                   started: float):
+    """统一的 503 满额应答：诊断开启时附 rejection_id 供展开查证。"""
+    elapsed = time.monotonic() - started
+    rej = _record_rejection(source, exc, kind, elapsed)
+    payload = {"error": "仪表两路已满", "detail": str(exc),
+                   "elapsed_ms": round(elapsed * 1000, 1)}
+    if exc.meter_id:
+        payload["meter_id"] = exc.meter_id
+    if exc.holders:
+        payload["holders"] = exc.holders
+    if rej is not None:
+        payload["rejection_id"] = rej["id"]
+    return jsonify(payload), 503
 
 
 # ---------------------------------------------------------------------- #
@@ -266,6 +323,8 @@ def index():
 @app.get("/api/state")
 def api_state():
     state = load_state()
+    with _diag_lock:
+        diag = _diag_enabled
     return jsonify({
         "mode": state["mode"],
         "target": state["target"],
@@ -273,6 +332,7 @@ def api_state():
         "entry": resolve_entry(),
         "legacy_peer": _legacy_peer,
         "held": sorted(_held_reads),
+        "diag": diag,
         "history": state["history"],
     })
 
@@ -282,10 +342,11 @@ def api_read():
     kind = (request.args.get("kind") or "FORCE").upper()
     if kind not in ("FORCE", "ZERO"):
         return jsonify({"error": "kind 仅支持 FORCE / ZERO"}), 400
+    started = time.monotonic()
     try:
         return jsonify(do_read(kind))
     except MeterFull as exc:
-        return jsonify({"error": "仪表两路已满", "detail": str(exc)}), 503
+        return _full_response(exc, "read", kind, started)
     except MeterError as exc:
         return jsonify({"error": str(exc)}), 502
 
@@ -335,6 +396,57 @@ def api_rollback():
     return jsonify({"ok": True, "mode": "legacy", "target": METER_OLD})
 
 
+# ---------------------------------------------------------------------- #
+# 拒读诊断：在线启停 + 拒读证据查询（纯内存操作，不触碰仪表连接）
+# ---------------------------------------------------------------------- #
+@app.post("/api/diag")
+def api_diag_toggle():
+    """在线启停拒读诊断：{enabled: true|false}。只翻内存开关，进程不重启。"""
+    global _diag_enabled
+    body = request.get_json(silent=True) or {}
+    enabled = bool(body.get("enabled"))
+    with _diag_lock:
+        old = _diag_enabled
+        _diag_enabled = enabled
+    with _state_lock:
+        state = load_state()
+        _record(state, "diag",
+                {"from": old, "to": enabled})
+        save_state(state)
+    return jsonify({
+        "ok": True,
+        "diag": enabled,
+        "pid": os.getpid(),
+        "note": ("拒读诊断已开启：此后满额拒读将存档证据"
+                 if enabled else "拒读诊断已关闭：满额仍报 503，但不再存档"),
+    })
+
+
+@app.get("/api/diag")
+def api_diag_state():
+    """诊断开关状态 + 已存档的拒读事件（新的在前）。"""
+    with _diag_lock:
+        return jsonify({
+            "enabled": _diag_enabled,
+            "count": len(_rejections),
+            "rejections": list(reversed(_rejections)),
+        })
+
+
+@app.get("/api/diag/<rej_id>")
+def api_diag_detail(rej_id: str):
+    """展开一条拒读证据：拒绝的仪表号 + 当时占用两路的挂起编号。
+
+    历史事件永久可查（保留最近 100 条）：放行/补挂/新拒读之后，
+    原窗口仍能查到原证据。
+    """
+    with _diag_lock:
+        for rej in _rejections:
+            if rej["id"] == rej_id:
+                return jsonify(rej)
+    return jsonify({"error": f"拒读事件 {rej_id} 不存在或已轮换"}), 404
+
+
 @app.get("/api/meters")
 def api_meters():
     out = {}
@@ -360,11 +472,12 @@ def api_hold():
     with _held_lock:
         if token in _held_reads:
             return jsonify({"error": f"token {token} 已存在"}), 409
+        started = time.monotonic()
         client = MeterClient(entry_path())
         try:
             held = client.hold(token)
         except MeterFull as exc:
-            return jsonify({"error": "仪表两路已满", "detail": str(exc)}), 503
+            return _full_response(exc, "hold", None, started)
         _held_reads[token] = held
     state = load_state()
     return jsonify({
@@ -423,7 +536,6 @@ def api_calibrate():
     t0 = time.monotonic()
     path = entry_path()
     target = resolve_entry()["target"]
-
     def _one(kind: str) -> dict:
         started = time.monotonic() - t0
         client = MeterClient(path, timeout=CALIBRATE_TIMEOUT)
@@ -444,8 +556,7 @@ def api_calibrate():
             force = fut_force.result(timeout=CALIBRATE_TIMEOUT)
             zero = fut_zero.result(timeout=CALIBRATE_TIMEOUT)
     except MeterFull as exc:
-        return jsonify({"error": "仪表两路已满，无法同时校准",
-                        "detail": str(exc)}), 503
+        return _full_response(exc, "calibrate", None, t0)
     except Exception as exc:  # noqa: BLE001 - 超时/仪表错误统一上报
         return jsonify({"error": f"校准失败: {exc}"}), 502
 

@@ -45,6 +45,11 @@ class Meter:
         self.held_total = 0            # 累计挂起次数
         self._stop = threading.Event()
         self._read_counter = 0
+        # 每路通道的占用台账：cid -> {"kind","token","since"}。
+        # 满两路拒绝时把台账快照随 ERR FULL 行直接推给被拒方，
+        # 取证不需要（也不可能）再开一条读数连接。
+        self._channels: dict[int, dict] = {}
+        self._conn_seq = 0
 
     # ------------------------------------------------------------------ #
     def _force_value(self) -> float:
@@ -59,10 +64,26 @@ class Meter:
         # 零点漂移极小
         return round(0.001 * (self._read_counter % 3), 4)
 
-    def snapshot(self) -> dict:
+    @staticmethod
+    def _describe(ch: dict) -> str:
+        """通道占用者的行协议安全描述：hold:<token> / read / probe / connected。"""
+        if ch["kind"] == "hold" and ch.get("token"):
+            return f"hold:{ch['token']}"
+        return ch["kind"]
+
+    def _mark(self, cid: int, kind: str, token: str | None = None) -> None:
+        with self._lock:
+            ch = self._channels.get(cid)
+            if ch is not None:
+                ch["kind"] = kind
+                if token is not None:
+                    ch["token"] = token
+
+    def snapshot(self, exclude: int | None = None) -> dict:
         with self._lock:
             return {
                 "meter_id": self.meter_id,
+                "pid": os.getpid(),
                 "socket": self.socket_path,
                 "connections_total": self.connections_total,
                 "connections_active": self.connections_active,
@@ -71,10 +92,13 @@ class Meter:
                 "held_total": self.held_total,
                 "max_channels": MAX_CHANNELS,
                 "ready_delay_ms": int(READY_DELAY * 1000),
+                "holders": [self._describe(ch)
+                            for cid, ch in self._channels.items()
+                            if cid != exclude],
             }
 
     # ------------------------------------------------------------------ #
-    def _handle(self, conn: socket.socket) -> None:
+    def _handle(self, conn: socket.socket, cid: int) -> None:
         connected_at = time.monotonic()
         f = conn.makefile("rwb", buffering=0)
         try:
@@ -88,15 +112,21 @@ class Meter:
                 upper = cmd.upper()
                 if upper == "INFO":
                     self._send(f, f"OK ID={self.meter_id} "
+                                  f"PID={os.getpid()} "
                                   f"READY_DELAY_MS={int(READY_DELAY*1000)} "
                                   f"MAX_CHANNELS={MAX_CHANNELS}")
                 elif upper.startswith("READ"):
+                    self._mark(cid, "read")
                     self._handle_read(f, upper, connected_at)
                 elif upper == "STAT":
+                    self._mark(cid, "probe")
                     self._send(f, "OK STAT " + json.dumps(
-                        self.snapshot(), separators=(",", ":")))
+                        self.snapshot(exclude=cid), separators=(",", ":")))
                 elif upper.startswith("HOLD"):
-                    token = cmd[4:].strip() or "default"
+                    # token 进 HOLDERS 行，剔除空白/逗号保证行协议可解析
+                    token = "_".join((cmd[4:].strip() or "default").split())
+                    token = token.replace(",", "_")
+                    self._mark(cid, "hold", token)
                     self._handle_hold(f, token)
                 elif upper == "PING":
                     self._send(f, "OK PONG")
@@ -127,15 +157,29 @@ class Meter:
         with self._lock:
             self.held_total += 1
         release_file = os.path.join(self.control_dir, f"release-{token}")
-        deadline = time.monotonic() + HOLD_MAX_SECONDS
-        # 放行方式：控制目录出现 release-<token> 文件
-        while time.monotonic() < deadline:
-            if os.path.exists(release_file):
-                self._send(f, f"OK METER={self.meter_id} KIND=FORCE "
-                              f"VALUE={self._force_value():.3f} HELD_RELEASED=1")
-                return
-            time.sleep(0.02)
-        self._send(f, "ERR HOLD_TIMEOUT")
+        # 带外就绪信号：HOLD 真正占住通道后才落 held-<token> 文件，
+        # 陪测/自测据此确认“已占路”，不必再开探针连接。
+        held_file = os.path.join(self.control_dir, f"held-{token}")
+        try:
+            with open(held_file, "w", encoding="utf-8") as fh:
+                fh.write(f"held at {time.time():.3f} meter={self.meter_id}\n")
+        except OSError:
+            pass
+        try:
+            deadline = time.monotonic() + HOLD_MAX_SECONDS
+            # 放行方式：控制目录出现 release-<token> 文件
+            while time.monotonic() < deadline:
+                if os.path.exists(release_file):
+                    self._send(f, f"OK METER={self.meter_id} KIND=FORCE "
+                                  f"VALUE={self._force_value():.3f} HELD_RELEASED=1")
+                    return
+                time.sleep(0.02)
+            self._send(f, "ERR HOLD_TIMEOUT")
+        finally:
+            try:
+                os.unlink(held_file)
+            except OSError:
+                pass
 
     @staticmethod
     def _send(f, text: str) -> None:
@@ -171,14 +215,25 @@ class Meter:
                 with self._lock:
                     self.connections_total += 1
                     self.connections_active += 1
+                    self._conn_seq += 1
+                    cid = self._conn_seq
+                    self._channels[cid] = {"kind": "connected", "token": None,
+                                           "since": round(time.time(), 3)}
                 t = threading.Thread(target=self._channel,
-                                     args=(conn,), daemon=True)
+                                     args=(conn, cid), daemon=True)
                 t.start()
             else:
                 with self._lock:
                     self.connections_rejected += 1
+                    # 拒绝瞬间的占用台账快照：谁占着两路，随拒绝行直接
+                    # 推给被拒方——此刻已满员，不可能再开连接去查。
+                    holders = ",".join(
+                        self._describe(ch) for ch in self._channels.values())
                 try:
-                    conn.sendall(b"ERR FULL CHANNELS=2\n")
+                    conn.sendall(
+                        f"ERR FULL METER={self.meter_id} "
+                        f"CHANNELS={MAX_CHANNELS} "
+                        f"HOLDERS={holders or 'none'}\n".encode("ascii"))
                 finally:
                     conn.close()
         srv.close()
@@ -186,13 +241,14 @@ class Meter:
             os.unlink(self.socket_path)
         print(f"[{self.meter_id}] stopped", flush=True)
 
-    def _channel(self, conn: socket.socket) -> None:
+    def _channel(self, conn: socket.socket, cid: int) -> None:
         try:
-            self._handle(conn)
+            self._handle(conn, cid)
         finally:
             conn.close()
             with self._lock:
                 self.connections_active -= 1
+                self._channels.pop(cid, None)
             self._slots.release()
 
 

@@ -33,7 +33,33 @@ class MeterError(RuntimeError):
 
 
 class MeterFull(MeterError):
-    pass
+    """仪表两路已满。
+
+    除原始拒绝行外，携带行内证据：拒绝的仪表号、当时占用两路的
+    持有者（hold:<token> / read / probe / connected）。证据全部来自
+    ERR FULL 响应行本身——满员时不可能再开一条连接去查。
+    """
+
+    def __init__(self, raw: str, meter_id: str | None = None,
+                 holders: list[str] | None = None,
+                 channels: int | None = None) -> None:
+        super().__init__(raw)
+        self.raw = raw
+        self.meter_id = meter_id
+        self.holders = list(holders or [])
+        self.channels = channels
+
+    @classmethod
+    def from_line(cls, resp: str) -> "MeterFull":
+        fields = _parse_kv(resp)
+        holders = [item for item in (fields.get("HOLDERS") or "").split(",")
+                   if item and item != "none"]
+        try:
+            channels = int(fields.get("CHANNELS", ""))
+        except ValueError:
+            channels = None
+        return cls(resp, meter_id=fields.get("METER") or None,
+                   holders=holders, channels=channels)
 
 
 @dataclass
@@ -128,7 +154,7 @@ class MeterClient:
                 waited_total += backoff
                 continue
             if resp.startswith("ERR FULL"):
-                raise MeterFull(resp)
+                raise MeterFull.from_line(resp)
             if not resp.startswith("OK"):
                 raise MeterError(resp)
             fields = _parse_kv(resp)
@@ -173,7 +199,7 @@ class MeterClient:
         finally:
             conn.close()
         if resp.startswith("ERR FULL"):
-            raise MeterFull(resp)
+            raise MeterFull.from_line(resp)
         if not resp.startswith("OK STAT "):
             raise MeterError(f"STAT 失败: {resp}")
         payload = resp.split("STAT ", 1)[1]

@@ -56,6 +56,7 @@
   <h1>测力台看板</h1>
   <span id="modeBadge" class="badge">…</span>
   <span id="targetBadge" class="badge">…</span>
+  <span id="diagBadge" class="badge btn-gray">诊断：…</span>
   <span class="muted">服务 PID：<b id="pid">-</b> · 共享入口：<code id="entry">-</code></span>
   <span class="muted" id="legacyPeer"></span>
 </header>
@@ -89,8 +90,27 @@
     </div>
     <h2 style="margin-top:18px">仪表连接统计</h2>
     <table id="meterStats"><thead><tr>
-      <th>仪表号</th><th>累计建连</th><th>当前连接</th><th>被拒(满两路)</th><th>成功读数</th><th>挂起</th>
+      <th>仪表号</th><th>PID</th><th>累计建连</th><th>当前连接</th><th>被拒(满两路)</th><th>成功读数</th><th>挂起</th><th>占用中</th>
     </tr></thead><tbody></tbody></table>
+  </section>
+
+  <section class="card" style="grid-column:1/-1">
+    <h2>拒读诊断（满额取证 · 可在线启停）</h2>
+    <div class="muted">
+      点读报「仪表两路已满」时，值班员要知道该找谁放行。开启诊断后，每次满额拒读
+      即刻存档证据：<b>拒绝请求的仪表号</b> + <b>当时占用两路的挂起编号</b>。
+      证据取自 ERR FULL 拒绝行本身，<b>不另开读数连接</b>；事件永久留存（最近 100 条），
+      放行/补挂之后原窗口仍可展开原证据。启停只翻开关，看板与仪表 PID 不变。
+    </div>
+    <div class="row">
+      <button id="diagBtn" class="btn-gray" onclick="toggleDiag()">…</button>
+      <span class="muted" id="diagMeta">-</span>
+    </div>
+    <table id="rejTable"><thead><tr>
+      <th>时间</th><th>事件号</th><th>来源</th><th>拒绝仪表</th>
+      <th>当时占用两路</th><th>耗时</th><th></th>
+    </tr></thead><tbody></tbody></table>
+    <div class="log" id="rejDetail" style="display:none; margin-top:10px"></div>
   </section>
 
   <section class="card" style="grid-column:1/-1">
@@ -118,7 +138,11 @@ function log(msg, cls='') {
 async function api(path, opts={}) {
   const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  if (!r.ok) {
+    const err = new Error(data.error || ('HTTP ' + r.status));
+    err.status = r.status; err.data = data;   // 503 时带 rejection_id / holders
+    throw err;
+  }
   return data;
 }
 function meterTag(m) {
@@ -137,6 +161,7 @@ async function refreshState() {
   document.getElementById('legacyPeer').innerHTML = s.legacy_peer
     ? 'legacy 长连接实际对端：' + meterTag(s.legacy_peer) : '';
   refreshStats();
+  refreshDiag();
 }
 async function refreshStats() {
   const stats = await api('/api/meters');
@@ -144,14 +169,61 @@ async function refreshStats() {
   tb.innerHTML = '';
   for (const [id, st] of Object.entries(stats)) {
     const tr = document.createElement('tr');
-    if (st.error) { tr.innerHTML = '<td>'+id+'</td><td colspan=5 class="err">'+st.error+'</td>'; }
+    if (st.error) { tr.innerHTML = '<td>'+id+'</td><td colspan=7 class="err">'+st.error+'</td>'; }
     else {
-      tr.innerHTML = '<td>'+meterTag(id)+'</td><td>'+st.connections_total+
+      tr.innerHTML = '<td>'+meterTag(id)+'</td><td>'+(st.pid ?? '-')+
+        '</td><td>'+st.connections_total+
         '</td><td>'+st.connections_active+'</td><td>'+st.connections_rejected+
-        '</td><td>'+st.reads_total+'</td><td>'+st.held_total+'</td>';
+        '</td><td>'+st.reads_total+'</td><td>'+st.held_total+
+        '</td><td>'+((st.holders && st.holders.length) ? st.holders.join(', ') : '-')+'</td>';
     }
     tb.appendChild(tr);
   }
+}
+let diagEnabled = false;
+async function refreshDiag() {
+  const d = await api('/api/diag');
+  diagEnabled = d.enabled;
+  const badge = document.getElementById('diagBadge');
+  badge.textContent = d.enabled ? '拒读诊断：开' : '拒读诊断：关';
+  badge.className = 'badge ' + (d.enabled ? 'fixed' : 'legacy');
+  const btn = document.getElementById('diagBtn');
+  btn.textContent = d.enabled ? '停用拒读诊断' : '启用拒读诊断';
+  btn.className = d.enabled ? 'btn-red' : 'btn-green';
+  document.getElementById('diagMeta').textContent =
+    '已存档拒读事件 ' + d.count + ' 条（保留最近 100 条）';
+  const tb = document.querySelector('#rejTable tbody');
+  tb.innerHTML = '';
+  for (const r of d.rejections) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td>'+r.ts+'</td><td><code>'+r.id+'</code></td><td>'+r.source+
+      '</td><td>'+meterTag(r.meter_id || '?')+'</td><td>'+(r.holders.join(', ') || '-')+
+      '</td><td>'+(r.elapsed_ms ?? '?')+' ms</td>'+
+      '<td><button class="btn-blue" style="padding:4px 10px" '+
+      'onclick="showRej(\''+r.id+'\')">展开</button></td>';
+    tb.appendChild(tr);
+  }
+}
+async function toggleDiag() {
+  const r = await api('/api/diag', {method:'POST',
+    body:JSON.stringify({enabled: !diagEnabled})});
+  log(r.note + '（PID ' + r.pid + ' 不变）', 'ok');
+  refreshDiag();
+}
+async function showRej(id) {
+  const r = await api('/api/diag/' + id);
+  const el = document.getElementById('rejDetail');
+  el.style.display = 'block';
+  el.innerHTML = '<div><b>拒读事件 ' + r.id + '</b>（' + r.ts + '，来源 ' + r.source +
+    '，模式 ' + r.mode + '，入口 ' + r.entry_target + '）</div>' +
+    '<div>拒绝请求的仪表号：<b>' + (r.meter_id || '?') + '</b>（上限 ' +
+    (r.channels ?? 2) + ' 路）</div>' +
+    '<div>当时占用两路的挂起编号：<b class="warn">' + (r.holders.join('、') || '无') +
+    '</b></div>' +
+    '<div>点读报满额耗时：' + (r.elapsed_ms ?? '?') + ' ms</div>' +
+    '<div class="muted">原始拒绝行：' + r.raw + '</div>';
+  log('展开拒读 ' + id + '：' + (r.meter_id || '?') + ' 两路被 ' +
+      (r.holders.join('、') || '?') + ' 占用', 'warn');
 }
 async function readOnce() {
   try {
@@ -164,7 +236,13 @@ async function readOnce() {
       'ms · 总耗时 ' + (r.elapsed_seconds*1000).toFixed(0) + 'ms · 对端 ' + r.meter_id;
     log('力值 ' + r.value.toFixed(3) + ' N 来自 ' + r.meter_id +
         '（' + r.connection + '）', r.meter_id === 'M-NEW' ? 'ok' : 'warn');
-  } catch (e) { log('读数失败：' + e.message, 'err'); }
+  } catch (e) {
+    const rid = e.data && e.data.rejection_id;
+    log('读数失败：' + e.message +
+        (rid ? '（已存档拒读 ' + rid + '，可在下方「拒读诊断」展开查占用者）' : ''),
+        'err');
+    if (rid) refreshDiag();
+  }
 }
 async function readZero() {
   try {
@@ -217,7 +295,11 @@ async function hold() {
       '已挂起 token=<code>'+r.token+'</code>，连接对端 socket=<code>'+r.socket+
       '</code>，等待放行…';
     log('挂起读数 ' + r.token + '（模式 ' + r.mode + '，入口 ' + r.target + '）', 'warn');
-  } catch (e) { log('挂起失败：' + e.message, 'err'); }
+  } catch (e) {
+    const rid = e.data && e.data.rejection_id;
+    log('挂起失败：' + e.message + (rid ? '（拒读 ' + rid + ' 已存档）' : ''), 'err');
+    if (rid) refreshDiag();
+  }
 }
 async function releaseHold() {
   const token = document.getElementById('holdToken').value.trim();

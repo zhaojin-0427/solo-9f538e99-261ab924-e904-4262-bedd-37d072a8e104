@@ -18,8 +18,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 BASE = os.environ.get("BASE_URL", "http://127.0.0.1:8080")
 SOCKET_DIR = os.environ.get("SOCKET_DIR", "/var/run/force")
+CONTROL_DIR = os.path.join(SOCKET_DIR, "control")
 STRACE = os.environ.get("STRACE_BIN", "strace")
 TRACE_LOG = os.environ.get("TRACE_LOG", "/tmp/strace-selftest.log")
+PEER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "peer_hold.py")
 
 PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
 results: list[dict] = []
@@ -38,6 +41,23 @@ def call(method: str, path: str, body: dict | None = None,
     except urllib.error.HTTPError as exc:
         payload = exc.read().decode()
         raise AssertionError(f"{method} {path} -> {exc.code} {payload}") from None
+
+
+def call_raw(method: str, path: str, body: dict | None = None,
+             timeout: float = 15.0) -> tuple[int, dict]:
+    """与 call 相同，但非 2xx 不抛错，返回 (status, json)——用于验证 503。"""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        BASE + path, data=data, method=method,
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode())
+        except Exception:  # noqa: BLE001 - 非 JSON 错误体
+            return exc.code, {}
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -370,6 +390,200 @@ def phase_i_channel_limit() -> None:
           f"active={stats.get('connections_active')}")
 
 
+# --------------------------------------------------------------------- #
+# 阶段 J：拒读诊断——在线启停 + 满额 500ms 内报出 + 证据留存可事后展开
+# --------------------------------------------------------------------- #
+def wait_held_file(token: str, want: bool = True,
+                   timeout: float = 5.0) -> bool:
+    """等仪表侧 held-<token> 带外文件出现/消失（确认挂起真正占路/离路）。"""
+    path = os.path.join(CONTROL_DIR, f"held-{token}")
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if os.path.exists(path) == want:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def hold_with_retry(token: str, tries: int = 8) -> int:
+    """看板挂起一笔；满员瞬时竞争时重试。返回尝试次数（用于对账）。"""
+    for attempt in range(1, tries + 1):
+        status, _data = call_raw("POST", "/api/hold", {"token": token})
+        if status == 200:
+            return attempt
+        time.sleep(0.3)
+    raise AssertionError(f"挂起 {token} 反复失败（{tries} 次）")
+
+
+def phase_j_reject_diag(pid: int) -> None:
+    print("\n=== 阶段 J：拒读诊断（在线启停 + 满额取证 + 证据留存） ===")
+    peer = None
+    tokens: list[str] = []
+    try:
+        # 前置：修复模式 + 入口指 M-OLD（看板与陪测在同一台表上挂起）
+        call("POST", "/api/fix")
+        call("POST", "/api/point", {"target": "M-OLD"})
+        meters0 = call("GET", "/api/meters")   # 每台 1 路统计探针，计入基线
+        pids0 = {m: meters0[m].get("pid") for m in ("M-OLD", "M-NEW")}
+        total0 = meters0["M-OLD"]["connections_total"]
+        rejected0 = meters0["M-OLD"]["connections_rejected"]
+        extra_rejected = 0     # 挂起重试造成的额外被拒数（正常为 0）
+
+        # J1 在线开启诊断（进程不重启）
+        r = call("POST", "/api/diag", {"enabled": True})
+        check("J1 拒读诊断可在线开启", r["diag"] is True and r["pid"] == pid,
+              f"diag={r['diag']} pid={r['pid']}")
+
+        # J2 看板挂起第一笔（占 M-OLD 第 1 路）
+        tok_a = f"diagA-{int(time.time())}"
+        tokens.append(tok_a)
+        extra_rejected += hold_with_retry(tok_a) - 1
+        check("J2 看板挂起一笔并确认占路", wait_held_file(tok_a),
+              f"token={tok_a}")
+
+        # J3 陪测客户端用原 Unix socket 行协议挂起第二笔（占第 2 路）
+        tok_b = f"diagB-{int(time.time())}"
+        peer = subprocess.Popen(
+            [sys.executable, PEER_SCRIPT, "--socket",
+             os.path.join(SOCKET_DIR, "entry.sock"), "--token", tok_b],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        check("J3 陪测客户端（原行协议 HOLD）挂起并确认占路",
+              wait_held_file(tok_b), f"token={tok_b}")
+
+        # J4 点读：500ms 内报满额，响应带拒读事件号
+        t0 = time.monotonic()
+        status, rej = call_raw("GET", "/api/read?kind=FORCE")
+        elapsed = time.monotonic() - t0
+        rej1 = rej.get("rejection_id")
+        check("J4 两路占满时点读 503 报「仪表两路已满」",
+              status == 503 and "满" in rej.get("error", ""),
+              f"status={status} error={rej.get('error')}")
+        check("J5 满额在 500ms 内报出",
+              elapsed < 0.5 and rej.get("elapsed_ms", 9999) < 500,
+              f"HTTP 往返 {elapsed*1000:.0f}ms，服务端 {rej.get('elapsed_ms')}ms")
+        check("J6 响应带拒读事件号供展开", bool(rej1), f"rejection_id={rej1}")
+
+        # J7 展开本次拒读：拒绝的仪表号 + 当时占用两路的挂起编号
+        status, d1 = call_raw("GET", f"/api/diag/{rej1}")
+        holders1 = set(d1.get("holders", []))
+        check("J7 展开拒读：拒绝请求的仪表号正确",
+              status == 200 and d1.get("meter_id") == "M-OLD",
+              f"meter={d1.get('meter_id')}")
+        check("J8 展开拒读：当时占用两路的挂起编号齐全",
+              {f"hold:{tok_a}", f"hold:{tok_b}"} <= holders1,
+              f"holders={sorted(holders1)}")
+
+        # J9 放行一笔：挂起照常放行并返回原表力值
+        rel = call("POST", "/api/hold/release", {"token": tok_a}, timeout=15)
+        tokens.remove(tok_a)
+        rd = rel.get("reading") or {}
+        check("J9 放行一笔：挂起读数仍返回原表 M-OLD 力值",
+              rd.get("meter_id") == "M-OLD"
+              and rd.get("value") is not None and 110 < rd["value"] < 130,
+              f"meter={rd.get('meter_id')} value={rd.get('value')}")
+
+        # J10 补挂一笔，从“另一窗口”再遇满额：新事件独立存档
+        wait_held_file(tok_a, want=False)
+        time.sleep(0.4)        # 等仪表侧 EOF 释放通道
+        tok_c = f"diagC-{int(time.time())}"
+        tokens.append(tok_c)
+        extra_rejected += hold_with_retry(tok_c) - 1
+        wait_held_file(tok_c)
+        status, rej2_payload = call_raw("GET", "/api/read?kind=FORCE")
+        rej2 = rej2_payload.get("rejection_id")
+        check("J10 补挂后另一窗口再遇满额：新拒读独立存档",
+              status == 503 and bool(rej2) and rej2 != rej1,
+              f"rej1={rej1} rej2={rej2}")
+        _s, d2 = call_raw("GET", f"/api/diag/{rej2}")
+        holders2 = set(d2.get("holders", []))
+        check("J11 新证据对应当前占用（tokB+tokC，不含已放行的 tokA）",
+              {f"hold:{tok_b}", f"hold:{tok_c}"} == holders2
+              and f"hold:{tok_a}" not in holders2,
+              f"holders={sorted(holders2)}")
+
+        # J12 原窗口再查原证据：放行/补挂/新拒读之后原样可查
+        _s, d1_again = call_raw("GET", f"/api/diag/{rej1}")
+        check("J12 原窗口仍可查到原证据（内容未被冲掉）",
+              d1_again.get("meter_id") == "M-OLD"
+              and set(d1_again.get("holders", [])) == holders1,
+              f"holders={d1_again.get('holders')}")
+
+        # J13 满员中反复取证（这些查询本身不得另开读数连接，见 J14 对账）
+        for _ in range(3):
+            call("GET", "/api/diag")
+            call("GET", f"/api/diag/{rej1}")
+            call("GET", f"/api/diag/{rej2}")
+
+        # 放行陪测那笔：原行协议客户端收到原表力值后退出
+        call("POST", "/api/hold/release", {"token": tok_b}, timeout=15)
+        out, _ = peer.communicate(timeout=10)
+        rc = peer.returncode
+        peer = None
+        check("J13 陪测挂起放行：原表 M-OLD 力值应答，客户端正常退出",
+              rc == 0 and "METER=M-OLD" in out and "VALUE=12" in out,
+              f"rc={rc} out={out.strip().splitlines()[-1] if out else ''}")
+
+        # 放行补挂那笔
+        rel = call("POST", "/api/hold/release", {"token": tok_c}, timeout=15)
+        tokens.remove(tok_c)
+        rd = rel.get("reading") or {}
+        check("J14 补挂读数放行同样返回原表力值",
+              rd.get("meter_id") == "M-OLD"
+              and rd.get("value") is not None and 110 < rd["value"] < 130,
+              f"value={rd.get('value')}")
+
+        # J15 对账：全程只多了 3 笔挂起连接 + 1 次统计探针，
+        # 被拒的恰为 2 次点读（+可能的挂起重试）——取证未另开读数连接。
+        time.sleep(0.8)        # 等连接关闭
+        meters1 = call("GET", "/api/meters")   # 本次探针 +1，计入期望值
+        d_total = meters1["M-OLD"]["connections_total"] - total0
+        d_rejected = (meters1["M-OLD"]["connections_rejected"] - rejected0)
+        check("J15 取证未另开读数连接（建连对账：3 挂起 + 1 探针）",
+              d_total == 4 and d_rejected == 2 + extra_rejected,
+              f"建连增量={d_total}（期望 4），被拒增量={d_rejected}"
+              f"（期望 {2 + extra_rejected}）")
+
+        # J16 在线停用诊断；看板与仪表 PID 全程不变
+        r = call("POST", "/api/diag", {"enabled": False})
+        st = call("GET", "/api/state")
+        meters2 = call("GET", "/api/meters")
+        pids1 = {m: meters2[m].get("pid") for m in ("M-OLD", "M-NEW")}
+        check("J16 在线停用诊断，看板与仪表 PID 均不变",
+              r["diag"] is False and st["pid"] == pid and pids1 == pids0,
+              f"web pid={st['pid']} 仪表 pid={pids1}")
+
+        # J17 停用后再遇满额：仍报 503 但不再存档
+        count_off = call("GET", "/api/diag")["count"]
+        tok_d = f"diagD-{int(time.time())}"
+        tok_e = f"diagE-{int(time.time())}"
+        tokens += [tok_d, tok_e]
+        hold_with_retry(tok_d)
+        wait_held_file(tok_d)
+        hold_with_retry(tok_e)
+        wait_held_file(tok_e)
+        status, rej3 = call_raw("GET", "/api/read?kind=FORCE")
+        count_after = call("GET", "/api/diag")["count"]
+        check("J17 停用后满额仍 503 但不再存档证据",
+              status == 503 and "rejection_id" not in rej3
+              and count_after == count_off,
+              f"status={status} 事件数 {count_off}→{count_after}")
+        for t in (tok_d, tok_e):
+            call("POST", "/api/hold/release", {"token": t}, timeout=15)
+            tokens.remove(t)
+    finally:
+        for t in list(tokens):     # 失败路径兜底：放行残留挂起
+            try:
+                call("POST", "/api/hold/release", {"token": t}, timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+        if peer is not None:
+            peer.terminate()
+            try:
+                peer.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                peer.kill()
+
+
 def main() -> int:
     wait_ready()
     pid = call("GET", "/api/state")["pid"]
@@ -381,6 +595,7 @@ def main() -> int:
     phase_g_pid_and_continuity(pid)
     phase_h_calibrate()
     phase_i_channel_limit()
+    phase_j_reject_diag(pid)
 
     summary = os.environ.get("SUMMARY_FILE")
     if summary:
